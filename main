@@ -1,0 +1,759 @@
+import React, { useState, useMemo, useEffect } from 'react';
+import { Calendar, Clock, Users, Plus, Check, ChevronRight, BarChart3, ArrowLeft, Loader2, List, CalendarDays, Trash2 } from 'lucide-react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
+import { getFirestore, collection, doc, setDoc, onSnapshot, deleteDoc } from 'firebase/firestore';
+
+// --- CONFIGURACIÓN FIREBASE ---
+const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+
+// Utilidades
+const generateTimeSlots = (start, end) => {
+  const slots = [];
+  for (let i = start; i <= end; i++) {
+    slots.push(`${i.toString().padStart(2, '0')}:00`);
+    slots.push(`${i.toString().padStart(2, '0')}:30`);
+  }
+  slots.pop(); 
+  return slots;
+};
+
+const formatDate = (dateString) => {
+  const options = { weekday: 'short', month: 'short', day: 'numeric' };
+  const date = new Date(dateString + 'T12:00:00');
+  return date.toLocaleDateString('es-ES', options);
+};
+
+export default function App() {
+  // --- ESTADOS DE LA APP ---
+  const [user, setUser] = useState(null);
+  const [loadingApp, setLoadingApp] = useState(true);
+  
+  // Vistas: 'loading', 'eventList', 'setup', 'voting', 'results'
+  const [currentView, setCurrentView] = useState('loading');
+  
+  // Datos Globales de Firebase
+  const [events, setEvents] = useState([]);
+  const [responses, setResponses] = useState([]);
+  
+  // Estado para el evento seleccionado actualmente
+  const [currentEventId, setCurrentEventId] = useState(null);
+
+  // Estado para el formulario de creación
+  const [newEventForm, setNewEventForm] = useState({
+    title: '',
+    description: '',
+    startDate: new Date().toISOString().split('T')[0],
+    endDate: new Date(Date.now() + 86400000 * 4).toISOString().split('T')[0],
+    startHour: 9,
+    endHour: 18,
+  });
+  
+  // Estados locales (UI Votación)
+  const [currentUser, setCurrentUser] = useState('');
+  const [currentSelection, setCurrentSelection] = useState(new Set());
+  const [savingVote, setSavingVote] = useState(false);
+
+  // --- 1. INICIALIZACIÓN DE AUTH ---
+  useEffect(() => {
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (error) {
+        console.error("Error en autenticación:", error);
+      }
+    };
+    initAuth();
+
+    const unsubscribeAuth = onAuthStateChanged(auth, (currentUser) => {
+      setUser(currentUser);
+    });
+
+    return () => unsubscribeAuth();
+  }, []);
+
+  // --- 2. SUSCRIPCIONES A FIREBASE ---
+  useEffect(() => {
+    if (!user) return;
+
+    setLoadingApp(true);
+    
+    // Colecciones públicas (REGLA: /artifacts/{appId}/public/data/...)
+    const eventsColRef = collection(db, 'artifacts', appId, 'public', 'data', 'events');
+    const responsesColRef = collection(db, 'artifacts', appId, 'public', 'data', 'responses');
+
+    // Escuchar todos los eventos disponibles
+    const unsubEvents = onSnapshot(eventsColRef, (snapshot) => {
+      const eventsData = [];
+      snapshot.forEach((doc) => {
+        eventsData.push({ id: doc.id, ...doc.data() });
+      });
+      // Ordenar por fecha de creación (los más recientes primero) en memoria
+      eventsData.sort((a, b) => b.createdAt - a.createdAt);
+      setEvents(eventsData);
+      
+      // Si estamos cargando, pasar a la lista
+      setCurrentView(prev => prev === 'loading' ? 'eventList' : prev);
+      setLoadingApp(false);
+    }, (error) => {
+      console.error("Error al escuchar eventos:", error);
+      setLoadingApp(false);
+    });
+
+    // Escuchar todas las respuestas
+    const unsubResponses = onSnapshot(responsesColRef, (snapshot) => {
+      const respData = [];
+      snapshot.forEach((doc) => {
+        respData.push({ id: doc.id, ...doc.data() });
+      });
+      setResponses(respData);
+    }, (error) => {
+      console.error("Error al escuchar respuestas:", error);
+    });
+
+    return () => {
+      unsubEvents();
+      unsubResponses();
+    };
+  }, [user, appId]);
+
+  // --- CÁLCULOS DEL EVENTO ACTUAL ---
+  const currentEvent = useMemo(() => {
+    return events.find(e => e.id === currentEventId) || null;
+  }, [events, currentEventId]);
+
+  const currentEventResponses = useMemo(() => {
+    return responses.filter(r => r.eventId === currentEventId);
+  }, [responses, currentEventId]);
+
+  const dates = useMemo(() => {
+    if (!currentEvent) return [];
+    const result = [];
+    let current = new Date(currentEvent.startDate + 'T12:00:00');
+    const end = new Date(currentEvent.endDate + 'T12:00:00');
+    
+    while (current <= end) {
+      result.push(current.toISOString().split('T')[0]);
+      current.setDate(current.getDate() + 1);
+    }
+    return result;
+  }, [currentEvent]);
+
+  const times = useMemo(() => {
+    if (!currentEvent) return [];
+    return generateTimeSlots(currentEvent.startHour, currentEvent.endHour);
+  }, [currentEvent]);
+
+  // --- MANEJADORES ---
+  const handleSetupSubmit = async (e) => {
+    e.preventDefault();
+    if (!user) return;
+    
+    try {
+      setSavingVote(true);
+      const eventsRef = collection(db, 'artifacts', appId, 'public', 'data', 'events');
+      const newEventDocRef = doc(eventsRef); // Genera ID automático
+      
+      await setDoc(newEventDocRef, {
+        ...newEventForm,
+        id: newEventDocRef.id,
+        createdBy: user.uid,
+        createdAt: Date.now()
+      });
+      
+      setCurrentEventId(newEventDocRef.id);
+      setCurrentView('voting');
+      // Resetear form
+      setNewEventForm({
+        title: '',
+        description: '',
+        startDate: new Date().toISOString().split('T')[0],
+        endDate: new Date(Date.now() + 86400000 * 4).toISOString().split('T')[0],
+        startHour: 9,
+        endHour: 18,
+      });
+    } catch (error) {
+      console.error("Error al crear evento:", error);
+      alert("Hubo un error al crear el evento.");
+    } finally {
+      setSavingVote(false);
+    }
+  };
+
+  const toggleSlot = (date, time) => {
+    const slotId = `${date}|${time}`;
+    const newSelection = new Set(currentSelection);
+    if (newSelection.has(slotId)) {
+      newSelection.delete(slotId);
+    } else {
+      newSelection.add(slotId);
+    }
+    setCurrentSelection(newSelection);
+  };
+
+  const handleVoteSubmit = async () => {
+    if (!currentUser.trim() || !user || !currentEventId) return;
+    
+    try {
+      setSavingVote(true);
+      
+      // ID único para la respuesta por usuario en este evento (Permite actualizar en la nube)
+      const responseId = `${currentEventId}_${user.uid}`;
+      const responseDocRef = doc(db, 'artifacts', appId, 'public', 'data', 'responses', responseId);
+      
+      await setDoc(responseDocRef, {
+        eventId: currentEventId,
+        name: currentUser.trim(),
+        userId: user.uid,
+        slots: Array.from(currentSelection),
+        timestamp: new Date().toISOString()
+      });
+      
+      // Al guardar pasamos a la vista de resultados sin borrar los datos locales
+      setCurrentView('results');
+    } catch (error) {
+      console.error("Error al guardar voto:", error);
+      alert("No se pudo guardar tu disponibilidad.");
+    } finally {
+      setSavingVote(false);
+    }
+  };
+
+  const goToEvent = (eventId) => {
+    setCurrentEventId(eventId);
+    
+    // Buscar si el usuario actual ya había votado en este evento para actualizarlo
+    const userExistingResponse = responses.find(r => r.eventId === eventId && r.userId === user?.uid);
+    
+    if (userExistingResponse) {
+      setCurrentUser(userExistingResponse.name);
+      setCurrentSelection(new Set(userExistingResponse.slots));
+    } else {
+      setCurrentUser('');
+      setCurrentSelection(new Set());
+    }
+    
+    setCurrentView('voting');
+  };
+
+  const handleDeleteEvent = async (eventId, e) => {
+    e.stopPropagation(); // Evitar entrar al evento al hacer clic en borrar
+    if (!window.confirm("¿Estás seguro de que quieres eliminar este proyecto? Se perderán todas las respuestas.")) return;
+    
+    try {
+      await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'events', eventId));
+    } catch (error) {
+      console.error("Error al eliminar evento:", error);
+      alert("No se pudo eliminar el proyecto.");
+    }
+  };
+
+  // --- VISTAS ---
+  if (loadingApp || currentView === 'loading') {
+    return (
+      <div className="min-h-screen bg-slate-100 flex items-center justify-center">
+        <div className="flex flex-col items-center text-slate-500">
+          <Loader2 className="w-10 h-10 animate-spin mb-4 text-indigo-600" />
+          <p className="font-medium">Cargando el panel de proyectos...</p>
+        </div>
+      </div>
+    );
+  }
+
+  // 1. VISTA: LISTA DE EVENTOS
+  const renderEventList = () => (
+    <div className="max-w-5xl mx-auto">
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 mb-8">
+        <div>
+          <h1 className="text-3xl font-bold text-slate-800 flex items-center">
+            <CalendarDays className="w-8 h-8 mr-3 text-indigo-600" />
+            Panel de Proyectos
+          </h1>
+          <p className="text-slate-500 mt-2">Selecciona un proyecto para registrar tus horarios o ver resultados.</p>
+        </div>
+        <button
+          onClick={() => setCurrentView('setup')}
+          className="bg-indigo-600 hover:bg-indigo-700 text-white px-5 py-3 rounded-xl font-medium transition-colors flex items-center shadow-sm w-full md:w-auto justify-center"
+        >
+          <Plus className="w-5 h-5 mr-2" />
+          Crear Nuevo Proyecto
+        </button>
+      </div>
+
+      {events.length === 0 ? (
+        <div className="bg-white rounded-2xl shadow-sm border border-slate-100 p-12 text-center">
+          <List className="w-16 h-16 mx-auto text-slate-300 mb-4" />
+          <h3 className="text-xl font-semibold text-slate-700 mb-2">No hay proyectos activos</h3>
+          <p className="text-slate-500 mb-6 max-w-md mx-auto">Crea el primer evento o proyecto para que tu equipo pueda empezar a votar por sus horarios disponibles.</p>
+          <button
+            onClick={() => setCurrentView('setup')}
+            className="text-indigo-600 font-medium hover:text-indigo-700 underline"
+          >
+            Crear ahora
+          </button>
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+          {events.map(event => {
+            // Contar cuantas respuestas tiene este evento
+            const respCount = responses.filter(r => r.eventId === event.id).length;
+            
+            return (
+              <div 
+                key={event.id}
+                onClick={() => goToEvent(event.id)}
+                className="bg-white rounded-2xl shadow-sm hover:shadow-md border border-slate-100 p-6 cursor-pointer transition-all hover:-translate-y-1 flex flex-col h-full"
+              >
+                <div className="flex-1">
+                  <div className="flex items-start justify-between">
+                    <h3 className="text-xl font-bold text-slate-800 mb-2 line-clamp-2 pr-2">{event.title}</h3>
+                    {event.createdBy === user.uid && (
+                      <button 
+                        onClick={(e) => handleDeleteEvent(event.id, e)}
+                        className="p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-600 rounded-md transition-colors"
+                        title="Eliminar proyecto"
+                      >
+                        <Trash2 className="w-5 h-5" />
+                      </button>
+                    )}
+                  </div>
+                  {event.description && (
+                    <p className="text-slate-500 text-sm mb-4 line-clamp-3">{event.description}</p>
+                  )}
+                </div>
+                
+                <div className="mt-4 pt-4 border-t border-slate-50 space-y-2">
+                  <div className="flex items-center text-xs font-medium text-slate-500">
+                    <Calendar className="w-4 h-4 mr-2 text-slate-400" />
+                    {formatDate(event.startDate)} - {formatDate(event.endDate)}
+                  </div>
+                  <div className="flex items-center justify-between mt-2">
+                    <span className="flex items-center text-xs font-medium text-indigo-600 bg-indigo-50 px-2.5 py-1 rounded-full">
+                      <Users className="w-3.5 h-3.5 mr-1" />
+                      {respCount} {respCount === 1 ? 'voto' : 'votos'}
+                    </span>
+                    <span className="text-indigo-600 group-hover:text-indigo-700 flex items-center text-sm font-semibold">
+                      Entrar <ChevronRight className="w-4 h-4 ml-1" />
+                    </span>
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+
+  // 2. VISTA: CREAR EVENTO
+  const renderSetup = () => (
+    <div className="max-w-2xl mx-auto bg-white p-6 rounded-2xl shadow-sm border border-slate-100">
+      <div className="flex items-center mb-6">
+        <button 
+          onClick={() => setCurrentView('eventList')}
+          className="p-2 text-slate-400 hover:bg-slate-50 hover:text-slate-700 rounded-lg transition-colors mr-3"
+        >
+          <ArrowLeft className="w-5 h-5" />
+        </button>
+        <h2 className="text-2xl font-bold text-slate-800">Crear Nuevo Proyecto</h2>
+      </div>
+
+      <form onSubmit={handleSetupSubmit} className="space-y-6">
+        <div>
+          <label className="block text-sm font-medium text-slate-700 mb-2">Nombre del Proyecto o Reunión</label>
+          <input
+            type="text"
+            required
+            className="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 outline-none transition-all"
+            value={newEventForm.title}
+            onChange={(e) => setNewEventForm({...newEventForm, title: e.target.value})}
+            placeholder="Ej. Proyecto Final de Programación"
+          />
+        </div>
+
+        <div>
+          <label className="block text-sm font-medium text-slate-700 mb-2">Descripción o Detalles (Opcional)</label>
+          <textarea
+            className="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 outline-none transition-all resize-none"
+            rows="2"
+            value={newEventForm.description}
+            onChange={(e) => setNewEventForm({...newEventForm, description: e.target.value})}
+            placeholder="Ej. Nos reuniremos para revisar los avances del sprint..."
+          ></textarea>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+          <div className="bg-slate-50 p-4 rounded-xl space-y-4 border border-slate-100">
+            <div className="flex items-center text-slate-700 font-medium mb-2">
+              <Calendar className="w-5 h-5 mr-2 text-indigo-500" />
+              Fechas Propuestas
+            </div>
+            <div>
+              <label className="block text-xs text-slate-500 mb-1">Desde el día</label>
+              <input
+                type="date"
+                required
+                className="w-full px-3 py-2 rounded-lg border border-slate-200 focus:ring-2 focus:ring-indigo-500 outline-none"
+                value={newEventForm.startDate}
+                onChange={(e) => setNewEventForm({...newEventForm, startDate: e.target.value})}
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-slate-500 mb-1">Hasta el día</label>
+              <input
+                type="date"
+                required
+                className="w-full px-3 py-2 rounded-lg border border-slate-200 focus:ring-2 focus:ring-indigo-500 outline-none"
+                value={newEventForm.endDate}
+                min={newEventForm.startDate}
+                onChange={(e) => setNewEventForm({...newEventForm, endDate: e.target.value})}
+              />
+            </div>
+          </div>
+
+          <div className="bg-slate-50 p-4 rounded-xl space-y-4 border border-slate-100">
+            <div className="flex items-center text-slate-700 font-medium mb-2">
+              <Clock className="w-5 h-5 mr-2 text-indigo-500" />
+              Rango de Horas
+            </div>
+            <div>
+              <label className="block text-xs text-slate-500 mb-1">Hora de inicio</label>
+              <select
+                className="w-full px-3 py-2 rounded-lg border border-slate-200 focus:ring-2 focus:ring-indigo-500 outline-none"
+                value={newEventForm.startHour}
+                onChange={(e) => setNewEventForm({...newEventForm, startHour: parseInt(e.target.value)})}
+              >
+                {Array.from({length: 24}).map((_, i) => (
+                  <option key={i} value={i}>{`${i.toString().padStart(2, '0')}:00`}</option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs text-slate-500 mb-1">Hora de fin</label>
+              <select
+                className="w-full px-3 py-2 rounded-lg border border-slate-200 focus:ring-2 focus:ring-indigo-500 outline-none"
+                value={newEventForm.endHour}
+                onChange={(e) => setNewEventForm({...newEventForm, endHour: parseInt(e.target.value)})}
+              >
+                {Array.from({length: 24}).map((_, i) => (
+                  <option key={i} value={i}>{`${i.toString().padStart(2, '0')}:00`}</option>
+                ))}
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <button
+          type="submit"
+          disabled={savingVote}
+          className={`w-full text-white font-medium py-3 rounded-xl transition-colors flex items-center justify-center shadow-sm ${
+            savingVote ? 'bg-indigo-400 cursor-not-allowed' : 'bg-indigo-600 hover:bg-indigo-700'
+          }`}
+        >
+          {savingVote ? (
+            <><Loader2 className="w-5 h-5 mr-2 animate-spin" /> Creando...</>
+          ) : (
+            <>Publicar Proyecto <ChevronRight className="w-5 h-5 ml-2" /></>
+          )}
+        </button>
+      </form>
+    </div>
+  );
+
+  // 3. VISTA: VOTACIÓN
+  const renderVoting = () => {
+    if (!currentEvent) return null;
+
+    return (
+      <div className="max-w-5xl mx-auto bg-white rounded-2xl shadow-sm border border-slate-100 overflow-hidden flex flex-col h-[85vh]">
+        <div className="p-4 md:p-6 border-b border-slate-100 bg-slate-50 shrink-0">
+          <div className="flex flex-col md:flex-row md:items-start justify-between gap-4">
+            <div>
+              <div className="flex items-center gap-3">
+                <button 
+                  onClick={() => setCurrentView('eventList')}
+                  className="p-1.5 text-slate-400 hover:bg-white hover:text-slate-700 rounded-lg transition-colors border border-transparent hover:border-slate-200 shadow-sm"
+                  title="Volver al Panel"
+                >
+                  <ArrowLeft className="w-5 h-5" />
+                </button>
+                <div className="flex items-center gap-2">
+                  <span className="bg-green-100 text-green-700 text-[10px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wider animate-pulse">En vivo</span>
+                  <h2 className="text-xl md:text-2xl font-bold text-slate-800">{currentEvent.title}</h2>
+                </div>
+              </div>
+              
+              {currentEvent.description && (
+                <p className="text-slate-600 text-sm mt-3 ml-11 max-w-2xl bg-white p-3 rounded-lg border border-slate-200 shadow-sm">
+                  {currentEvent.description}
+                </p>
+              )}
+              <p className="text-indigo-600 font-medium text-sm mt-3 ml-11 flex items-center">
+                <Check className="w-4 h-4 mr-1" />
+                Marca los horarios en los que estás disponible.
+              </p>
+            </div>
+            <div className="flex gap-3">
+              <button 
+                onClick={() => setCurrentView('results')}
+                className="px-4 py-2 text-indigo-600 bg-indigo-50 hover:bg-indigo-100 rounded-lg font-medium transition-colors flex items-center text-sm w-full md:w-auto justify-center"
+              >
+                <BarChart3 className="w-4 h-4 mr-2" />
+                Ver {currentEventResponses.length} {currentEventResponses.length === 1 ? 'respuesta' : 'respuestas'}
+              </button>
+            </div>
+          </div>
+          
+          <div className="mt-4 md:mt-6 ml-0 md:ml-11 flex flex-col md:flex-row items-stretch md:items-center gap-3">
+            <div className="flex items-center flex-1 bg-white border-2 border-slate-200 focus-within:border-indigo-600 rounded-xl px-3 transition-colors">
+              <div className="w-8 h-8 rounded-full bg-indigo-100 flex items-center justify-center text-indigo-600 font-bold shrink-0">
+                {currentUser ? currentUser.charAt(0).toUpperCase() : '?'}
+              </div>
+              <input
+                type="text"
+                placeholder="Ingresa tu nombre..."
+                className="flex-1 px-3 py-3 md:py-2 outline-none bg-transparent text-base md:text-lg font-medium placeholder-slate-400"
+                value={currentUser}
+                onChange={(e) => setCurrentUser(e.target.value)}
+              />
+            </div>
+            <button
+              onClick={handleVoteSubmit}
+              disabled={!currentUser.trim() || currentSelection.size === 0 || savingVote}
+              className={`px-6 py-3 md:py-2 rounded-xl font-medium flex items-center justify-center transition-all ${
+                (!currentUser.trim() || currentSelection.size === 0 || savingVote) 
+                  ? 'bg-slate-100 text-slate-400 cursor-not-allowed' 
+                  : 'bg-green-500 hover:bg-green-600 text-white shadow-sm'
+              }`}
+            >
+              {savingVote ? (
+                <><Loader2 className="w-5 h-5 mr-2 animate-spin" /> Guardando...</>
+              ) : (
+                <><Check className="w-5 h-5 mr-2" /> Enviar Disponibilidad</>
+              )}
+            </button>
+          </div>
+        </div>
+
+        <div className="flex-1 overflow-auto p-2 md:p-6 bg-white relative">
+          <div className="inline-block min-w-full">
+            <table className="w-full border-collapse">
+              <thead>
+                <tr>
+                  <th className="sticky top-0 left-0 z-20 bg-white border-b-2 border-slate-200 p-2 md:p-3 min-w-[60px] md:min-w-[80px]"></th>
+                  {dates.map(date => (
+                    <th key={date} className="sticky top-0 z-10 bg-white border-b-2 border-slate-200 p-2 md:p-3 min-w-[100px] md:min-w-[120px] text-center">
+                      <div className="font-semibold text-slate-800 text-xs md:text-sm capitalize">{formatDate(date)}</div>
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {times.map(time => (
+                  <tr key={time}>
+                    <td className="sticky left-0 z-10 bg-white border-r-2 border-slate-100 p-1 md:p-2 text-right text-[10px] md:text-xs font-medium text-slate-500 align-middle">
+                      {time}
+                    </td>
+                    {dates.map(date => {
+                      const slotId = `${date}|${time}`;
+                      const isSelected = currentSelection.has(slotId);
+                      return (
+                        <td key={slotId} className="border border-slate-100 p-1">
+                          <button
+                            onClick={() => toggleSlot(date, time)}
+                            className={`w-full h-10 md:h-12 rounded-md transition-all duration-150 ${
+                              isSelected 
+                                ? 'bg-indigo-500 hover:bg-indigo-600 shadow-inner scale-[0.98]' 
+                                : 'bg-slate-50 hover:bg-indigo-50'
+                            }`}
+                            aria-label={`Seleccionar ${time} el ${date}`}
+                          >
+                            {isSelected && <Check className="w-4 h-4 md:w-5 md:h-5 text-white mx-auto" />}
+                          </button>
+                        </td>
+                      );
+                    })}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    );
+  };
+
+  // 4. VISTA: RESULTADOS
+  const renderResults = () => {
+    if (!currentEvent) return null;
+    
+    const totalParticipants = currentEventResponses.length;
+    
+    const slotCounts = {};
+    currentEventResponses.forEach(response => {
+      response.slots.forEach(slot => {
+        slotCounts[slot] = (slotCounts[slot] || 0) + 1;
+      });
+    });
+
+    const getHeatmapColor = (count) => {
+      if (count === 0 || totalParticipants === 0) return 'bg-slate-50';
+      const ratio = count / totalParticipants;
+      if (ratio <= 0.25) return 'bg-emerald-100';
+      if (ratio <= 0.5) return 'bg-emerald-300';
+      if (ratio <= 0.75) return 'bg-emerald-500';
+      return 'bg-emerald-600';
+    };
+
+    const getVotersForSlot = (slotId) => {
+      return currentEventResponses.filter(r => r.slots.includes(slotId)).map(r => r.name).join(', ');
+    };
+
+    return (
+      <div className="max-w-5xl mx-auto bg-white rounded-2xl shadow-sm border border-slate-100 overflow-hidden flex flex-col h-[85vh]">
+        <div className="p-4 md:p-6 border-b border-slate-100 bg-slate-50 shrink-0">
+          <div className="flex flex-col md:flex-row md:items-start justify-between gap-4">
+            <div>
+              <div className="flex items-center gap-3 mb-1">
+                <button 
+                  onClick={() => setCurrentView('voting')}
+                  className="p-1.5 text-slate-400 hover:bg-white hover:text-slate-700 rounded-lg transition-colors border border-transparent hover:border-slate-200 shadow-sm"
+                  title="Volver a Votar"
+                >
+                  <ArrowLeft className="w-5 h-5" />
+                </button>
+                <h2 className="text-xl md:text-2xl font-bold text-slate-800">Resultados: {currentEvent.title}</h2>
+              </div>
+              {currentEvent.description && (
+                <p className="text-slate-600 text-sm mt-3 ml-11 max-w-2xl bg-white p-3 rounded-lg border border-slate-200 shadow-sm">
+                  {currentEvent.description}
+                </p>
+              )}
+              <p className="text-slate-500 text-sm flex items-center mt-3 ml-11">
+                <Users className="w-4 h-4 mr-1.5" />
+                {totalParticipants} {totalParticipants === 1 ? 'persona ha' : 'personas han'} respondido
+              </p>
+            </div>
+            
+            <div className="flex flex-col gap-2">
+              <button
+                onClick={() => {
+                  setCurrentView('voting');
+                }}
+                className="px-5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl font-medium transition-colors flex items-center justify-center text-sm shadow-sm"
+              >
+                <Plus className="w-4 h-4 mr-2" />
+                Actualizar disponibilidad
+              </button>
+              <button
+                onClick={() => setCurrentView('eventList')}
+                className="px-5 py-2 bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 rounded-xl font-medium transition-colors flex items-center justify-center text-sm"
+              >
+                <List className="w-4 h-4 mr-2" />
+                Ver todos los proyectos
+              </button>
+            </div>
+          </div>
+
+          {totalParticipants > 0 && (
+            <div className="mt-4 md:mt-6 flex flex-wrap items-center text-[10px] md:text-xs text-slate-500 gap-y-2 ml-0 md:ml-11">
+              <span className="w-full md:w-auto mr-2">Disponibilidad:</span>
+              <div className="flex items-center gap-1 mr-3">
+                <div className="w-3 h-3 md:w-4 md:h-4 rounded bg-slate-50 border border-slate-200"></div> <span>0/{totalParticipants}</span>
+              </div>
+              <div className="flex items-center gap-1 mr-3">
+                <div className="w-3 h-3 md:w-4 md:h-4 rounded bg-emerald-100"></div> <span>Pocos</span>
+              </div>
+              <div className="flex items-center gap-1 mr-3">
+                <div className="w-3 h-3 md:w-4 md:h-4 rounded bg-emerald-400"></div> <span>Varios</span>
+              </div>
+              <div className="flex items-center gap-1">
+                <div className="w-3 h-3 md:w-4 md:h-4 rounded bg-emerald-600"></div> <span className="font-medium text-slate-700">Todos ({totalParticipants})</span>
+              </div>
+            </div>
+          )}
+        </div>
+
+        <div className="flex-1 overflow-auto p-2 md:p-6 bg-white">
+          {totalParticipants === 0 ? (
+            <div className="h-full flex flex-col items-center justify-center text-slate-400 p-6 text-center">
+              <BarChart3 className="w-16 h-16 mb-4 opacity-20" />
+              <p className="text-lg font-medium text-slate-600">Aún no hay respuestas</p>
+              <p className="text-sm mt-1 max-w-sm">Comparte el enlace del proyecto para que puedan marcar su disponibilidad.</p>
+            </div>
+          ) : (
+            <div className="inline-block min-w-full pb-10">
+              <table className="w-full border-collapse">
+                <thead>
+                  <tr>
+                    <th className="sticky top-0 left-0 z-20 bg-white border-b-2 border-slate-200 p-2 md:p-3 min-w-[60px] md:min-w-[80px]"></th>
+                    {dates.map(date => (
+                      <th key={date} className="sticky top-0 z-10 bg-white border-b-2 border-slate-200 p-2 md:p-3 min-w-[100px] md:min-w-[120px] text-center">
+                        <div className="font-semibold text-slate-800 text-xs md:text-sm capitalize">{formatDate(date)}</div>
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {times.map(time => (
+                    <tr key={time}>
+                      <td className="sticky left-0 z-10 bg-white border-r-2 border-slate-100 p-1 md:p-2 text-right text-[10px] md:text-xs font-medium text-slate-500 align-middle">
+                        {time}
+                      </td>
+                      {dates.map(date => {
+                        const slotId = `${date}|${time}`;
+                        const count = slotCounts[slotId] || 0;
+                        const bgColor = getHeatmapColor(count);
+                        const isPerfectMatch = count > 0 && count === totalParticipants;
+                        const voters = getVotersForSlot(slotId);
+                        
+                        return (
+                          <td key={slotId} className="border border-slate-100 p-1 relative group">
+                            <div 
+                              className={`w-full h-10 md:h-12 rounded-md flex items-center justify-center transition-colors ${bgColor} ${isPerfectMatch ? 'ring-2 ring-emerald-500 ring-offset-1' : ''}`}
+                            >
+                              {count > 0 && (
+                                <span className={`text-xs md:text-sm font-bold ${count > (totalParticipants/2) ? 'text-white' : 'text-emerald-800'}`}>
+                                  {count}
+                                </span>
+                              )}
+                            </div>
+                            
+                            {count > 0 && (
+                              <div className="absolute bottom-full left-1/2 -translate-x-1/2 mb-2 w-max max-w-[200px] bg-slate-800 text-white text-xs rounded-lg px-3 py-2 opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none z-30 shadow-lg">
+                                <span className="block font-semibold mb-1 border-b border-slate-600 pb-1">{time} el {formatDate(date)}</span>
+                                <span className="text-slate-200 leading-relaxed">{voters}</span>
+                                <div className="absolute top-full left-1/2 -translate-x-1/2 -mt-1 border-4 border-transparent border-t-slate-800"></div>
+                              </div>
+                            )}
+                          </td>
+                        );
+                      })}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <div className="min-h-screen bg-slate-100 text-slate-900 p-2 md:p-6 lg:p-8 font-sans">
+      {currentView === 'eventList' && renderEventList()}
+      {currentView === 'setup' && renderSetup()}
+      {currentView === 'voting' && renderVoting()}
+      {currentView === 'results' && renderResults()}
+    </div>
+  );
+}
